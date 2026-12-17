@@ -10,6 +10,7 @@ import { useValueRef } from "@/hooks/use-stable-callback";
 import { colorForId } from "@/lib/utils";
 import { HttpSyncProvider } from "./http-sync";
 import { MonacoYBinding } from "./monaco-binding";
+import { resolveRealtimeUrl } from "./realtime-url";
 import type { ConnectionState, WorkspaceFile, WorkspaceRole } from "./types";
 
 // Monaco ships every language and worker inside the package. Serving that copy
@@ -17,9 +18,9 @@ import type { ConnectionState, WorkspaceFile, WorkspaceRole } from "./types";
 // editor opens on a cold cache, a hotel wifi, or a blocked network.
 loader.config({ paths: { vs: "/monaco/vs" } });
 
-// Inlined at build time. Local dev runs the Hocuspocus websocket service and
-// sets this; Vercel leaves it empty so the HTTPS polling transport is used.
-const REALTIME_URL = process.env.NEXT_PUBLIC_REALTIME_URL || null;
+// Local dev runs the Hocuspocus websocket service and sets this; Vercel leaves
+// it empty so the HTTPS long-poll transport is used. A loopback URL that leaked
+// into a deployed build is ignored by resolveRealtimeUrl().
 
 type Transport = "ws" | "http" | "local";
 
@@ -73,7 +74,10 @@ export function EditorPane({
     onLiveError,
   });
 
-  const [transport, setTransport] = useState<Transport>(REALTIME_URL ? "ws" : "http");
+  const realtimeUrl = resolveRealtimeUrl();
+  const [transport, setTransport] = useState<Transport>(() =>
+    resolveRealtimeUrl() ? "ws" : "http",
+  );
   const [status, setStatus] = useState<ConnectionState>("connecting");
   const [synced, setSynced] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -142,9 +146,9 @@ export function EditorPane({
       });
     };
 
-    if (transport === "ws" && REALTIME_URL) {
+    if (transport === "ws" && realtimeUrl) {
       const hp = new HocuspocusProvider({
-        url: REALTIME_URL,
+        url: realtimeUrl,
         name: `file:${file.id}`,
         document: doc,
         token: tokenFactory,
@@ -210,7 +214,7 @@ export function EditorPane({
       doc.destroy();
       if (docRef.current === doc) docRef.current = null;
     };
-  }, [transport, file.id, user.id, user.name, tokenFactory, attachBinding, handlersRef]);
+  }, [transport, realtimeUrl, file.id, user.id, user.name, tokenFactory, attachBinding, handlersRef]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({ readOnly: role === "viewer", domReadOnly: role === "viewer" });

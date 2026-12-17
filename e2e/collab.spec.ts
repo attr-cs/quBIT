@@ -62,17 +62,21 @@ test("two people converge on one file", async ({ browser }) => {
   await alice.locator(".monaco-editor .view-lines").first().click({ position: { x: 120, y: 60 } });
   await alice.keyboard.press("Control+End");
   await alice.keyboard.type("\n// convergence from alice\n", { delay: 8 });
+  const aliceTypedAt = Date.now();
   await expect(bob.locator(".monaco-editor").first()).toContainText("convergence from alice", {
     timeout: 20_000,
   });
+  console.log(`[sync] alice -> bob arrived in ${Date.now() - aliceTypedAt} ms after typing`);
 
   // And back the other way.
   await bob.locator(".monaco-editor .view-lines").first().click({ position: { x: 120, y: 60 } });
   await bob.keyboard.press("Control+End");
   await bob.keyboard.type("// reply from bob\n", { delay: 8 });
+  const bobTypedAt = Date.now();
   await expect(alice.locator(".monaco-editor").first()).toContainText("reply from bob", {
     timeout: 20_000,
   });
+  console.log(`[sync] bob -> alice arrived in ${Date.now() - bobTypedAt} ms after typing`);
 
   await aliceCtx.close();
   await bobCtx.close();

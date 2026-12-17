@@ -2,9 +2,17 @@
 
 import * as Y from "yjs";
 
-const POLL_MS = 650;
-const PUSH_DEBOUNCE_MS = 60;
-const REQUEST_TIMEOUT_MS = 12_000;
+/**
+ * HTTPS Yjs transport for Vercel / serverless. No websocket is needed:
+ * - GET  /api/files/[id]/sync?since=N&clientId=C&wait=6000 is a long-poll that
+ *   the server holds until the document version or remote presence changes.
+ * - POST /api/files/[id]/sync pushes merged CRDT updates / presence.
+ */
+const LONG_POLL_MS = 6_000;
+const PUSH_DEBOUNCE_MS = 20;
+const REQUEST_TIMEOUT_MS = 20_000;
+const RECONNECT_DELAY_MS = 350;
+const HEARTBEAT_MS = 4_500;
 
 type SyncPeer = {
   clientId: string;
@@ -95,13 +103,6 @@ export class HttpAwareness {
   }
 }
 
-/**
- * HTTPS Yjs transport for Vercel. It mirrors the small slice of
- * HocuspocusProvider that EditorPane needs (document updates, synced status,
- * awareness) by polling the database-backed `/api/files/[id]/sync` endpoint.
- * No websocket or external realtime host is required, so it works behind
- * networks that block non-HTTPS ports.
- */
 export class HttpSyncProvider {
   readonly awareness: HttpAwareness;
   private readonly doc: Y.Doc;
@@ -114,15 +115,15 @@ export class HttpSyncProvider {
   private synced = false;
   private connectedOnce = false;
   private destroyed = false;
-  private fetching = false;
+  private fatal = false;
   private pushing = false;
   private pushAgain = false;
   private initialFailures = 0;
   private errorShown = false;
   private queue: Uint8Array[] = [];
-  private pollTimer: number | null = null;
   private pushTimer: number | null = null;
   private retryTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
   private abort: AbortController | null = null;
 
   constructor(options: {
@@ -141,17 +142,21 @@ export class HttpSyncProvider {
     this.awareness.onLocalChange = () => this.schedulePush();
 
     this.doc.on("update", this.handleDocUpdate);
-    void this.pull();
-    this.pollTimer = window.setInterval(() => void this.pull(), POLL_MS);
+    // Keep this client's presence row fresh while idle so remote cursors do
+    // not expire after the 15s server TTL.
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.synced) this.schedulePush(0);
+    }, HEARTBEAT_MS);
+    void this.pullLoop();
   }
 
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
     this.doc.off("update", this.handleDocUpdate);
-    if (this.pollTimer) window.clearInterval(this.pollTimer);
     if (this.pushTimer) window.clearTimeout(this.pushTimer);
     if (this.retryTimer) window.clearTimeout(this.retryTimer);
+    if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
     this.abort?.abort();
     this.abort = null;
     this.queue = [];
@@ -172,16 +177,46 @@ export class HttpSyncProvider {
     }, delay);
   }
 
-  private async pull() {
-    if (this.destroyed || this.fetching) return;
-    this.fetching = true;
+  private async pullLoop() {
+    while (!this.destroyed && !this.fatal) {
+      try {
+        const wait = this.synced ? LONG_POLL_MS : 0;
+        const result = await this.pullOnce(wait);
+        if (result === "fatal") return;
+        this.initialFailures = 0;
+        if (this.errorShown) {
+          this.errorShown = false;
+          this.onError(null);
+        }
+        if (!this.synced) await delay(60);
+      } catch {
+        if (this.destroyed) return;
+        if (this.synced) {
+          if (this.connectedOnce) {
+            this.connectedOnce = false;
+            this.onStatus("reconnecting");
+          }
+          await delay(RECONNECT_DELAY_MS);
+        } else {
+          this.initialFailures += 1;
+          if (this.initialFailures >= 3) {
+            this.showError("Could not reach the file sync service. Check your connection and try again.");
+          }
+          await delay(500);
+        }
+      }
+    }
+  }
+
+  private async pullOnce(waitMs: number): Promise<"ok" | "fatal"> {
     const controller = new AbortController();
     this.abort = controller;
-    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS + waitMs);
     try {
       const query = new URLSearchParams({
         since: String(this.version),
         clientId: String(this.awareness.clientID),
+        wait: String(waitMs),
       });
       const response = await fetch(`/api/files/${this.fileId}/sync?${query}`, {
         cache: "no-store",
@@ -196,24 +231,20 @@ export class HttpSyncProvider {
           (response.status === 401
             ? "Your session has expired. Sign in again to open this file."
             : "The file could not be synchronized.");
-        this.handlePullFailure(message, response.status === 401 || response.status === 403 || response.status === 404);
-        return;
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          this.fatal = true;
+          this.showError(message);
+          return "fatal";
+        }
+        throw new Error(message);
       }
       const data = (await response.json()) as PullResponse;
-      if (this.destroyed) return;
-      this.initialFailures = 0;
+      if (this.destroyed) return "ok";
       if (this.errorShown) {
         this.errorShown = false;
         this.onError(null);
       }
-      if (data.state) {
-        try {
-          Y.applyUpdate(this.doc, base64ToBytes(data.state), this);
-        } catch {
-          // Ignore a malformed state; the next poll retries with fresh state.
-        }
-      }
-      this.version = Math.max(this.version, data.version);
+      this.applyDocument(data.state, data.version);
       this.awareness.syncRemote(data.peers ?? []);
 
       if (!this.synced) {
@@ -226,42 +257,28 @@ export class HttpSyncProvider {
         this.connectedOnce = true;
         this.onStatus("connected");
       }
-    } catch {
-      if (!this.destroyed) {
-        if (this.synced) {
-          this.connectedOnce = false;
-          this.onStatus("reconnecting");
-        } else {
-          this.initialFailures += 1;
-          if (this.initialFailures >= 3) {
-            this.handlePullFailure("Could not reach the file sync service. Check your connection and try again.", false);
-          }
-        }
-      }
+      return "ok";
     } finally {
       window.clearTimeout(timeout);
       if (this.abort === controller) this.abort = null;
-      this.fetching = false;
     }
   }
 
-  private handlePullFailure(message: string, fatal: boolean) {
-    if (this.destroyed) return;
-    if (this.synced && !fatal) {
-      this.connectedOnce = false;
-      this.onStatus("reconnecting");
-      return;
-    }
-    if (fatal || this.initialFailures >= 3) {
-      if (!this.errorShown) {
-        this.errorShown = true;
-        this.onError(message);
-      }
-      if (fatal) {
-        if (this.pollTimer) window.clearInterval(this.pollTimer);
-        this.pollTimer = null;
+  private applyDocument(state: string | null, version: number) {
+    if (state) {
+      try {
+        Y.applyUpdate(this.doc, base64ToBytes(state), this);
+      } catch {
+        // Ignore a malformed state; the next pull retries with fresh state.
       }
     }
+    if (Number.isFinite(version)) this.version = Math.max(this.version, version);
+  }
+
+  private showError(message: string) {
+    if (this.destroyed || this.errorShown) return;
+    this.errorShown = true;
+    this.onError(message);
   }
 
   private async push() {
@@ -273,9 +290,6 @@ export class HttpSyncProvider {
     const updates = this.queue;
     this.queue = [];
     const update = updates.length > 0 ? bytesToBase64(Y.mergeUpdates(updates)) : null;
-    if (update === null) {
-      // Awareness-only pushes are still useful for cursors, so continue.
-    }
     this.pushing = true;
     this.pushAgain = false;
     try {
@@ -288,34 +302,41 @@ export class HttpSyncProvider {
           awareness: this.awareness.getLocalState(),
         }),
       });
-      if (!response.ok) throw new Error("push failed");
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as
+          | { error?: { message?: string } }
+          | null;
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          this.showError(data?.error?.message ?? "Your role does not allow editing this file.");
+          this.fatal = true;
+          return;
+        }
+        throw new Error(data?.error?.message ?? "push failed");
+      }
       const data = (await response.json()) as PushResponse;
       if (this.destroyed) return;
-      if (data.state) {
-        try {
-          Y.applyUpdate(this.doc, base64ToBytes(data.state), this);
-        } catch {
-          // Next pull will retry with a full state.
-        }
-        this.version = Math.max(this.version, data.version);
-      }
+      this.applyDocument(data.state, data.version);
     } catch {
       if (!this.destroyed) {
-        if (updates.length > 0) this.queue = [...updates, ...this.queue];
+        if (update !== null) this.queue = [...updates, ...this.queue];
         if (!this.retryTimer) {
           this.retryTimer = window.setTimeout(() => {
             this.retryTimer = null;
             void this.push();
-          }, 1500);
+          }, 600);
         }
       }
     } finally {
       this.pushing = false;
-      if (!this.destroyed && (this.pushAgain || this.queue.length > 0)) {
-        this.schedulePush(40);
+      if (!this.destroyed && !this.fatal && (this.pushAgain || this.queue.length > 0)) {
+        this.schedulePush(15);
       }
     }
   }
+}
+
+function delay(ms: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 function bytesToBase64(bytes: Uint8Array) {

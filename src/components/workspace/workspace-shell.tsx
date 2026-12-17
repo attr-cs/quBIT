@@ -30,6 +30,7 @@ import { useDebouncedCallback, useInterval, useValueRef } from "@/hooks/use-stab
 import { colorForId, cn, timeAgo } from "@/lib/utils";
 import { EditorPane } from "./editor-pane";
 import { FileTree } from "./file-tree";
+import { resolveRealtimeUrl } from "./realtime-url";
 import { RoomRail } from "./room-rail";
 import type { RoomMessage } from "./room-chat";
 import {
@@ -91,7 +92,8 @@ export function WorkspaceShell({
   const [renameTarget, setRenameTarget] = useState<WorkspaceFileSummary | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WorkspaceFileSummary | null>(null);
 
-  const wsEnabled = Boolean(process.env.NEXT_PUBLIC_REALTIME_URL);
+  const realtimeUrl = resolveRealtimeUrl();
+  const wsEnabled = Boolean(realtimeUrl);
   const editorRef = useRef<MonacoEditor.IStandaloneCodeEditor | null>(null);
   const workspaceProviderRef = useRef<HocuspocusProvider | null>(null);
   const activeFileRef = useValueRef(activeFile);
@@ -132,7 +134,7 @@ export function WorkspaceShell({
   }, [initialFile]);
 
   useEffect(() => {
-    const url = process.env.NEXT_PUBLIC_REALTIME_URL;
+    const url = resolveRealtimeUrl();
     if (!url) return;
 
     const doc = new Y.Doc();
@@ -194,6 +196,7 @@ export function WorkspaceShell({
     };
   }, [
     workspaceId,
+    realtimeUrl,
     tokenFactory,
     scheduleRefresh,
     activeFileRef,
@@ -217,11 +220,11 @@ export function WorkspaceShell({
   // activity rail still arrive without a websocket on Vercel.
   useInterval(() => {
     void refreshWorkspace();
-  }, wsEnabled ? 20_000 : 3_500);
+  }, wsEnabled ? 20_000 : 2_000);
 
   useInterval(() => {
     if (!wsEnabled) setMessageTick((tick) => tick + 1);
-  }, 3_500);
+  }, 2_000);
 
   const openFile = useCallback(
     async (file: WorkspaceFileSummary) => {
